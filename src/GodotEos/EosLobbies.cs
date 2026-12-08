@@ -17,7 +17,8 @@ public sealed record EosLobbyInfo(string Id, string Owner, int Members, int MaxM
 /// <summary>
 /// The service's lobbies: a player makes one (and owns it), others find it by searching a bucket and join it. Joining is
 /// what makes a player a member: a lobby tracks its members (<see cref="EosLobby"/>), so the owner can let only them
-/// connect. Lobbies have no host migration: when the owner leaves, the lobby closes.
+/// connect. By default a lobby closes when its owner leaves; one made with host migration stays open and the service
+/// makes another member the owner (<see cref="EosLobby.TryTakeOwnerChange"/>).
 /// </summary>
 public sealed class EosLobbies
 {
@@ -26,7 +27,7 @@ public sealed class EosLobbies
     // The SDK's thread only.
     private readonly Dictionary<string, LobbyDetails> _found = new();
     private readonly Dictionary<string, EosLobby> _joined = new();
-    private ulong _notice;
+    private ulong _notice, _updates;
 
     public EosLobbies(EosPlatform platform)
     {
@@ -36,9 +37,11 @@ public sealed class EosLobbies
 
     /// <summary>
     /// Makes a lobby in <paramref name="bucket"/> (e.g. the game and its network version: only lobbies in the same
-    /// bucket are found) with public text <paramref name="attributes"/>; the player owns it.
+    /// bucket are found) with public text <paramref name="attributes"/>; the player owns it. With
+    /// <paramref name="hostMigration"/> the lobby outlives its owner: another member becomes the owner.
     /// </summary>
-    public Task<EosLobby> CreateAsync(string bucket, int maxMembers, IReadOnlyDictionary<string, string> attributes) =>
+    public Task<EosLobby> CreateAsync(string bucket, int maxMembers, IReadOnlyDictionary<string, string> attributes,
+        bool hostMigration = false) =>
         _platform.Run<EosLobby>((platform, done) =>
         {
             Watch(platform);
@@ -51,7 +54,7 @@ public sealed class EosLobbies
                 PresenceEnabled = false,
                 AllowInvites = false,
                 BucketId = bucket,
-                DisableHostMigration = true,
+                DisableHostMigration = !hostMigration,
                 EnableRTCRoom = false,
                 EnableJoinById = false,
             };
@@ -63,34 +66,16 @@ public sealed class EosLobbies
                     return;
                 }
                 string id = info.LobbyId;
-                var lobby = new EosLobby(this, id, _platform.UserId!, true);
+                var lobby = new EosLobby(this, id, _platform.UserId!, _platform.UserId!, hostMigration);
                 lobby.Add(_platform.UserId!);
                 _joined[id] = lobby;
-                var modify = new UpdateLobbyModificationOptions { LocalUserId = _platform.User, LobbyId = id };
-                var result = lobbies.UpdateLobbyModification(ref modify, out var modification);
-                if (result != Result.Success || modification is null)
+                SetAttributes(platform, lobby, attributes, ok =>
                 {
-                    EosPlatform.Fail(done, "listing the lobby", result);
-                    return;
-                }
-                foreach (var (key, value) in attributes)
-                {
-                    var add = new LobbyModificationAddAttributeOptions
-                    {
-                        Attribute = new AttributeData { Key = key, Value = value },
-                        Visibility = LobbyAttributeVisibility.Public,
-                    };
-                    modification.AddAttribute(ref add);
-                }
-                var update = new UpdateLobbyOptions { LobbyModificationHandle = modification };
-                lobbies.UpdateLobby(ref update, null, (ref UpdateLobbyCallbackInfo updated) =>
-                {
-                    if (updated.ResultCode == Result.Success)
+                    if (ok == Result.Success)
                         done.TrySetResult(lobby);
                     else
-                        EosPlatform.Fail(done, "listing the lobby", updated.ResultCode);
+                        EosPlatform.Fail(done, "listing the lobby", ok);
                 });
-                modification.Release();
             });
         });
 
@@ -166,7 +151,7 @@ public sealed class EosLobbies
                     return;
                 }
                 string id = info.LobbyId;
-                var joined = new EosLobby(this, id, lobby.Owner, false);
+                var joined = new EosLobby(this, id, lobby.Owner, _platform.UserId!, false);
                 var copy = new CopyLobbyDetailsHandleOptions { LobbyId = id, LocalUserId = _platform.User };
                 if (lobbies.CopyLobbyDetailsHandle(ref copy, out var now) == Result.Success && now is not null)
                 {
@@ -177,6 +162,7 @@ public sealed class EosLobbies
                         if (now.GetMemberByIndex(ref member)?.ToString() is { } m)
                             joined.Add(m);
                     }
+                    Refresh(joined, now);
                     now.Release();
                 }
                 joined.Add(_platform.UserId!);
@@ -197,7 +183,75 @@ public sealed class EosLobbies
             Leave(platform, lobby, ok => done.TrySetResult(ok));
         });
 
+    /// <summary>Owner only: hands the lobby to <paramref name="member"/> (a lobby made with host migration).</summary>
+    internal Task PromoteAsync(EosLobby lobby, string member) =>
+        _platform.Run<bool>((platform, done) =>
+        {
+            var promote = new PromoteMemberOptions { LobbyId = lobby.Id, LocalUserId = _platform.User, TargetUserId = ProductUserId.FromString(member) };
+            platform.GetLobbyInterface().PromoteMember(ref promote, null, (ref PromoteMemberCallbackInfo info) =>
+            {
+                if (info.ResultCode == Result.Success)
+                    done.TrySetResult(true);
+                else
+                    EosPlatform.Fail(done, "promoting a member", info.ResultCode);
+            });
+        });
+
+    /// <summary>Owner only: adds or changes public text attributes.</summary>
+    internal Task SetAttributesAsync(EosLobby lobby, IReadOnlyDictionary<string, string> attributes) =>
+        _platform.Run<bool>((platform, done) => SetAttributes(platform, lobby, attributes, result =>
+        {
+            if (result == Result.Success)
+                done.TrySetResult(true);
+            else
+                EosPlatform.Fail(done, "changing lobby attributes", result);
+        }));
+
     // ------------------------------------------------------------------ the SDK's thread
+
+    private void SetAttributes(PlatformInterface platform, EosLobby lobby, IReadOnlyDictionary<string, string> attributes, Action<Result> done)
+    {
+        var lobbies = platform.GetLobbyInterface();
+        var modify = new UpdateLobbyModificationOptions { LocalUserId = _platform.User, LobbyId = lobby.Id };
+        var result = lobbies.UpdateLobbyModification(ref modify, out var modification);
+        if (result != Result.Success || modification is null)
+        {
+            done(result);
+            return;
+        }
+        foreach (var (key, value) in attributes)
+        {
+            var add = new LobbyModificationAddAttributeOptions
+            {
+                Attribute = new AttributeData { Key = key, Value = value },
+                Visibility = LobbyAttributeVisibility.Public,
+            };
+            modification.AddAttribute(ref add);
+        }
+        var update = new UpdateLobbyOptions { LobbyModificationHandle = modification };
+        lobbies.UpdateLobby(ref update, null, (ref UpdateLobbyCallbackInfo updated) =>
+        {
+            if (updated.ResultCode == Result.Success)
+                foreach (var (key, value) in attributes)
+                    lobby.SetAttribute(key, value);
+            done(updated.ResultCode);
+        });
+        modification.Release();
+    }
+
+    /// <summary>Owner and attributes as the service last told them.</summary>
+    private static void Refresh(EosLobby lobby, LobbyDetails details)
+    {
+        if (Describe(details) is not { } info)
+            return;
+        var options = new LobbyDetailsCopyInfoOptions();
+        if (details.CopyInfo(ref options, out var raw) == Result.Success && raw is { } detailsInfo)
+            lobby.HostMigration = detailsInfo.AllowHostMigration;
+        foreach (var (key, value) in info.Attributes)
+            lobby.SetAttribute(key, value);
+        if (info.Owner.Length > 0)
+            lobby.SetOwner(info.Owner);
+    }
 
     private void Leave(PlatformInterface platform, EosLobby lobby, Action<bool> done)
     {
@@ -209,7 +263,7 @@ public sealed class EosLobbies
             _platform.Answered();
             done(result == Result.Success);
         }
-        if (lobby.IsOwner)
+        if (lobby.IsOwner && !lobby.HostMigration)
         {
             var destroy = new DestroyLobbyOptions { LocalUserId = _platform.User, LobbyId = lobby.Id };
             lobbies.DestroyLobby(ref destroy, null, (ref DestroyLobbyCallbackInfo info) => Answered(info.ResultCode));
@@ -233,7 +287,9 @@ public sealed class EosLobbies
         _found.Clear();
         if (_notice != 0)
             platform.GetLobbyInterface().RemoveNotifyLobbyMemberStatusReceived(_notice);
-        _notice = 0;
+        if (_updates != 0)
+            platform.GetLobbyInterface().RemoveNotifyLobbyUpdateReceived(_updates);
+        _notice = _updates = 0;
     }
 
     /// <summary>Members coming and going, in every lobby this player is in.</summary>
@@ -252,6 +308,9 @@ public sealed class EosLobbies
                 case LobbyMemberStatus.Joined:
                     lobby.Add(member);
                     break;
+                case LobbyMemberStatus.Promoted:
+                    lobby.SetOwner(member);
+                    break;
                 case LobbyMemberStatus.Left:
                 case LobbyMemberStatus.Disconnected:
                 case LobbyMemberStatus.Kicked:
@@ -267,6 +326,18 @@ public sealed class EosLobbies
                     _joined.Remove(id);
                     lobby.Close();
                     break;
+            }
+        });
+        var updates = new AddNotifyLobbyUpdateReceivedOptions();
+        _updates = platform.GetLobbyInterface().AddNotifyLobbyUpdateReceived(ref updates, null, (ref LobbyUpdateReceivedCallbackInfo info) =>
+        {
+            if (info.LobbyId?.ToString() is not { } id || !_joined.TryGetValue(id, out var lobby))
+                return;
+            var copy = new CopyLobbyDetailsHandleOptions { LobbyId = id, LocalUserId = _platform.User };
+            if (platform.GetLobbyInterface().CopyLobbyDetailsHandle(ref copy, out var details) == Result.Success && details is not null)
+            {
+                Refresh(lobby, details);
+                details.Release();
             }
         });
     }
@@ -291,30 +362,52 @@ public sealed class EosLobbies
 }
 
 /// <summary>
-/// A lobby this player is in, with its members as they come and go. Members change on the SDK's thread; read them, and
-/// take the changes, from any thread.
+/// A lobby this player is in, with its members, owner and attributes as they change. They change on the SDK's thread;
+/// read them, and take the changes, from any thread.
 /// </summary>
 public sealed class EosLobby
 {
     private readonly EosLobbies _lobbies;
+    private readonly string _self;
     private readonly ConcurrentDictionary<string, byte> _members = new();
     private readonly ConcurrentQueue<(string Member, bool Joined)> _changes = new();
+    private readonly ConcurrentQueue<string> _ownerChanges = new();
+    private readonly ConcurrentDictionary<string, string> _attributes = new();
+    private volatile string _owner;
     private volatile bool _closed;
 
-    internal EosLobby(EosLobbies lobbies, string id, string owner, bool isOwner)
+    internal EosLobby(EosLobbies lobbies, string id, string owner, string self, bool hostMigration)
     {
         _lobbies = lobbies;
         Id = id;
-        Owner = owner;
-        IsOwner = isOwner;
+        _owner = owner;
+        _self = self;
+        HostMigration = hostMigration;
     }
 
     public string Id { get; }
 
-    /// <summary>The owner's product user id.</summary>
-    public string Owner { get; }
+    /// <summary>The owner's product user id. Changes only in a lobby with host migration.</summary>
+    public string Owner => _owner;
 
-    public bool IsOwner { get; }
+    public bool IsOwner => _owner == _self;
+
+    /// <summary>The lobby outlives its owner (made with host migration).</summary>
+    public bool HostMigration { get; internal set; }
+
+    /// <summary>Public text attributes, as last known (the owner's changes arrive a moment later for the others).</summary>
+    public IReadOnlyDictionary<string, string> Attributes => _attributes;
+
+    public string? GetAttribute(string key) => _attributes.TryGetValue(key, out var value) ? value : null;
+
+    /// <summary>Owner only: adds or changes public text attributes.</summary>
+    public Task SetAttributesAsync(IReadOnlyDictionary<string, string> attributes) => _lobbies.SetAttributesAsync(this, attributes);
+
+    /// <summary>Owner only, with host migration: makes <paramref name="member"/> the owner.</summary>
+    public Task PromoteAsync(string member) => _lobbies.PromoteAsync(this, member);
+
+    /// <summary>The next owner, after the owner left or promoted someone, in order.</summary>
+    public bool TryTakeOwnerChange([NotNullWhen(true)] out string? owner) => _ownerChanges.TryDequeue(out owner);
 
     /// <summary>The owner closed it, this player was kicked, or this player left.</summary>
     public bool IsClosed => _closed;
@@ -337,6 +430,17 @@ public sealed class EosLobby
 
     /// <summary>Leaves the lobby; the owner closes it.</summary>
     public Task LeaveAsync() => _lobbies.LeaveAsync(this);
+
+    internal void SetOwner(string owner)
+    {
+        if (_owner != owner)
+        {
+            _owner = owner;
+            _ownerChanges.Enqueue(owner);
+        }
+    }
+
+    internal void SetAttribute(string key, string value) => _attributes[key] = value;
 
     internal void Add(string member)
     {
