@@ -5,6 +5,7 @@ Epic Online Services for Godot .NET games: sign-in with a device account, lobbie
 - `EosPlatform`: the SDK on a thread of its own (every SDK call runs there; the game gets tasks back), device-account sign-in (`SignInWithDeviceAsync`, making the player the first time), and renewal of the hour-long sign-in before it runs out, retried with backoff.
 - `EosLobbies` / `EosLobby`: make a lobby in a bucket with text attributes, search a bucket, join. Joined players are members, and a lobby tracks them as they come and go (`Has`, `TryTakeChange`). By default the lobby closes when the owner leaves. Opt in with `CreateAsync(..., hostMigration: true)` and it stays open, with another member as owner (`Owner`, `TryTakeOwnerChange`); the owner can hand it over (`PromoteAsync`). The owner can change attributes at any time (`SetAttributesAsync`), and members read them (`GetAttribute`).
 - `EosP2P`: packets on one socket, by channel, reliable (ordered) or not; direct, or through Epic's relays. Nobody connects unless `Accepts` says so (a game lets in its lobby's members); packets from anyone else are dropped.
+- `EosPlayerData`: the signed-in player's own files in Player Data Storage (`ReadAsync`, `WriteAsync`, `ListAsync`, `DeleteAsync`). Needs the product's encryption key, and the service throttles writes, so save on checkpoints.
 - `EosKeys`: the product's keys, from a JSON file or the environment. They belong to the game and should stay out of public repositories.
 
 ## Building
